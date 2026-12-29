@@ -603,7 +603,7 @@ class AIReadWriteSpinLock
             m_writers_cv_mutex_was_locked = true;
 #endif
             RWSLDout(dc::notice, "m_writers_cv_mutex is locked.");
-            previous_state = m_state.fetch_add(increment, std::memory_order::release);  // Synchronize with rdunlock.
+            previous_state = m_state.fetch_add(increment, increment == successful_rd2wrlock ? std::memory_order::acq_rel : std::memory_order::release);  // Synchronize with rdunlock/wrunlock.
             // Trying to remove a reader, writer or converting writer that isn't there!
             // Do not call rdunlock or rd2wrlock without having a read-lock; nor call wrunlock or wr2rdlock without having a write-lock.
             ASSERT(((previous_state + increment) & sign_bits_rwc) == 0);
@@ -663,12 +663,18 @@ class AIReadWriteSpinLock
 
       RWSLDout(dc::notice, "Not calling notify_one()");
       int64_t previous_state;
-      if constexpr (increment == one_rdlock)
+      if constexpr (increment == one_rdlock || increment == one_wrlock || increment == finalize_wrlock)
       {
-        // Need to sync with the last wrunlock.
+        // Need to sync with the last wrunlock / rdunlock.
         previous_state = m_state.fetch_add(increment, std::memory_order::acquire);
         // Trying to remove a reader, writer or converting writer that isn't there!
         // Do not call rdunlock or rd2wrlock without having a read-lock; nor call wrunlock or wr2rdlock without having a write-lock.
+        ASSERT(((previous_state + increment) & sign_bits_rwc) == 0);
+      }
+      else if constexpr (increment == one_rdunlock)
+      {
+        // Synchronize with wrlock / rd2wrlock observing R == 0.
+        previous_state = m_state.fetch_add(increment, std::memory_order::release);
         ASSERT(((previous_state + increment) & sign_bits_rwc) == 0);
       }
       else
@@ -736,7 +742,7 @@ private:
         m_readers_cv.wait(lk, [this, &read_locked](){
           RWSLDout(dc::notice, "Inside m_readers_cv.wait()'s lambda; m_readers_cv_mutex is locked.");
           int64_t state = 0; // If m_state is in the "unlocked" state (0), then replace it with one_rdlock (1).
-          read_locked = m_state.compare_exchange_weak(state, one_rdlock, std::memory_order::relaxed, std::memory_order::relaxed);
+          read_locked = m_state.compare_exchange_weak(state, one_rdlock, std::memory_order::acquire, std::memory_order::relaxed);
           RWSLDout(dc::notice|continued_cf, "compare_exchange_weak(0, 1, ...) = " << read_locked << "... ");
           TPY;
           // If this returned true, then m_state was 0 and is now 1,
@@ -831,7 +837,7 @@ private:
         m_writers_cv.wait(lk, [this, state, &write_locked]() mutable {
           RWSLDout(dc::notice, "Inside m_writers_cv.wait()'s lambda; m_writers_cv_mutex is locked.");
           state &= V_mask;        // Demand C = W = R = 0.
-          write_locked = m_state.compare_exchange_weak(state, state + finalize_wrlock, std::memory_order::relaxed, std::memory_order::relaxed);
+          write_locked = m_state.compare_exchange_weak(state, state + finalize_wrlock, std::memory_order::acquire, std::memory_order::relaxed);
           RWSLDout(dc::notice|continued_cf, "compare_exchange_weak(" << get_counters(state) << ", " << get_counters(state + finalize_wrlock) << ", ...) = " << write_locked << "... ");
           TPY;
           // If this returned true, then m_state was state (C == W == R == 0) and is now state + finalize_wrlock,
@@ -927,7 +933,7 @@ private:
           // Trying to remove a reader and converting writer that aren't both there!
           // Do not call rdunlock or rd2wrlock without having a read-lock; nor call wrunlock or wr2rdlock without having a write-lock.
           ASSERT(((state + successful_rd2wrlock) & sign_bits_rwc) == 0);
-          write_locked = m_state.compare_exchange_weak(state, state + successful_rd2wrlock, std::memory_order::relaxed, std::memory_order::relaxed);
+          write_locked = m_state.compare_exchange_weak(state, state + successful_rd2wrlock, std::memory_order::acq_rel, std::memory_order::relaxed);
           RWSLDout(dc::notice|continued_cf, "compare_exchange_weak(" << get_counters(state) << ", " << get_counters(state + successful_rd2wrlock) << ", ...) = " << write_locked << "... ");
 #if DEBUG_RWSPINLOCK
           if (write_locked)
